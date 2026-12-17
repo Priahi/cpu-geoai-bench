@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+      - name: Ruff
+        run: ruff check .
+      - name: Mypy
+        run: mypy
+      - name: Unit tests
+        run: python -m pytest
+      - name: CLI smoke
+        run: |
+          cgb --help
+          cgb hardware
+          cgb tasks
+          cgb fit --tiles-per-orbit 400 --joules-per-tile 0.8 --power-budget-w 15
+          cgb run --synthetic --task smoke-cls --model numpy-baseline --precision fp32 --device cpu --repeats 2 --warmup 1 --json-out "$RUNNER_TEMP/run.json"
+          cgb report "$RUNNER_TEMP/run.json"
+          python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+          from cpu_geoai_bench.models.onnx_adapter import export_baseline_onnx
+          chips = Path("chips")
+          chips.mkdir()
+          np.save(chips / "0.npy", np.zeros((3, 16, 16), np.float32))
+          weight = np.zeros((3, 4), np.float32)
+          bias = np.zeros((4,), np.float32)
+          raw = export_baseline_onnx(
+              weight,
+              bias,
+              kind="classification",
+              precision="fp32",
+              input_scale=None,
+              weight_scale=None,
+          )
+          Path("tiny.onnx").write_bytes(raw)
+          PY
+          cgb run --onnx tiny.onnx --chips chips --repeats 2 --warmup 1 --threads 1,2 --json-out "$RUNNER_TEMP/chips.json"
+          cgb report "$RUNNER_TEMP/chips.json"
+      - name: Build
+        run: |
+          python -m build
+          twine check dist/*
